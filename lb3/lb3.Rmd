@@ -1,0 +1,286 @@
+---
+title: "Лабораторна робота №3. Розвідувальний аналіз даних. Візуалізація"
+subtitle: "Тема дослідження: Прогнозування цін на квартири"
+author: "Морозова Юліана"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+# Мета роботи та постановка задачі
+
+**Мета роботи:** оволодіти методами розвідувального аналізу даних (*Exploratory Data Analysis, EDA*) та їх візуалізації засобами мови R у середовищі RStudio на прикладі задачі **«Прогнозування цін на квартири»**.
+
+Як вхідний набір використано охайні дані (`apartments_tidy.csv`), підготовлені в **Лабораторній роботі №2**. Для усунення дублювання характеристик об'єктів між кварталами основний багатовимірний аналіз (кореляція, PCA та сегментація) виконано на актуальному зрізі **4-го кварталу (`Q4`)**, а динаміку використано для перевірки стабільності цінових трендів.
+
+У межах розвідувального аналізу даних необхідно дати відповіді на такі запитання:
+
+1. Чи є дані комплектними та якісними (відсутність пропусків, нулів, аномальних викидів)?
+2. Який характер розподілу (варіації) мають основні числові та категоріальні змінні?
+3. Які зв'язки (коваріація та кореляція) існують між площею, поверхом, кількістю кімнат та ціною?
+4. Чи можна знизити розмірність простору ознак за допомогою методу головних компонент (PCA) та виділити однорідні цінові сегменти квартир?
+
+# Перевірка якості та описові статистики даних
+
+Завантажимо очищений набір даних, сформуємо зріз `Q4` із розрахунковою змінною `price_per_sqm` (вартість 1 м² у дол. США) та перевіримо комплектність змінних.
+
+```{r load-and-status}
+library(rio)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(corrplot)
+
+apartments_tidy <- import("data/apartments_tidy.csv")
+
+apts_q4 <- apartments_tidy %>%
+  filter(quarter == "Q4") %>%
+  mutate(
+    price_per_sqm = round(price_k * 1000 / area_sqm, 0),
+    district = factor(district),
+    renovation = factor(renovation)
+  )
+
+data_status <- data.frame(
+  variable = names(apts_q4),
+  type = sapply(apts_q4, function(x) class(x)[1]),
+  n_na = sapply(apts_q4, function(x) sum(is.na(x))),
+  n_zeros = sapply(apts_q4, function(x) if (is.numeric(x)) sum(x == 0, na.rm = TRUE) else 0L),
+  n_unique = sapply(apts_q4, function(x) length(unique(x))),
+  row.names = NULL
+)
+
+knitr::kable(
+  data_status,
+  col.names = c("Змінна", "Тип", "Кількість NA", "Кількість нулів", "Унікальних значень"),
+  caption = "Табл. 1. Перевірка комплектності та типів змінних зрізу Q4"
+)
+```
+
+Усі змінні є комплектними (`NA = 0`), нульові значення в числових показниках відсутні. Обчислимо зведені статистичні характеристики числових ознак.
+
+```{r numeric-profiling}
+num_cols <- apts_q4 %>%
+  select(area_sqm, rooms, floor, total_floors, price_k, price_per_sqm)
+
+num_summary <- num_cols %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "val") %>%
+  group_by(variable) %>%
+  summarise(
+    mean = round(mean(val), 2),
+    sd = round(sd(val), 2),
+    cv = round(sd(val) / mean(val), 3),
+    min = round(min(val), 2),
+    median = round(median(val), 2),
+    max = round(max(val), 2),
+    iqr = round(IQR(val), 2),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  num_summary,
+  col.names = c("Змінна", "Середнє", "Ст. відхилення", "Коеф. варіації", "Мін.", "Медіана", "Макс.", "IQR"),
+  caption = "Табл. 2. Описові статистики числових змінних"
+)
+```
+
+# Аналіз варіації: розподіли змінних та пошук викидів
+
+Дослідимо розподіл вартості квартир (`price_k`) та ціни за 1 м² (`price_per_sqm`) за допомогою гістограм і кривих щільності, а також перевіримо наявність викидів по районах за допомогою діаграм розмаху (*boxplot*).
+
+```{r variation-hist, fig.cap="Рис. 1. Розподіл вартості квартир у 4-му кварталі (гістограма та щільність)"}
+ggplot(apts_q4, aes(x = price_k)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = 12, fill = "#3498DB", color = "white", alpha = 0.75) +
+  geom_density(color = "#2C3E50", linewidth = 1.1) +
+  labs(
+    title = "Розподіл вартості квартир (Q4)",
+    x = "Вартість квартири, тис. $",
+    y = "Щільність"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r variation-boxplot, fig.cap="Рис. 2. Варіація вартості 1 м² житла в розрізі районів"}
+ggplot(apts_q4, aes(x = reorder(district, price_per_sqm, FUN = median), y = price_per_sqm, fill = district)) +
+  geom_boxplot(alpha = 0.8, show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "Порівняння розподілу ціни за м² по районах",
+    x = "Район",
+    y = "Ціна за 1 м², $"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r variation-renovation, fig.cap="Рис. 3. Частотний розподіл квартир за станом ремонту"}
+ggplot(apts_q4, aes(x = renovation, fill = renovation)) +
+  geom_bar(show.legend = FALSE, alpha = 0.85) +
+  labs(
+    title = "Розподіл об'єктів за типом ремонту",
+    x = "Стан ремонту",
+    y = "Кількість квартир"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Як видно з графіків, найвищу медіанну вартість 1 м² мають райони **Печерськ** та **Центр**, а найнижчу - **Троєщина**. Значних критичних викидів, які свідчили б про помилки в даних, не виявлено.
+
+# Аналіз коваріації та кореляційний аналіз
+
+Дослідимо взаємозв'язок між площею квартири та її вартістю в розрізі районів, а також обчислимо матрицю коефіцієнтів кореляції Пірсона для всіх числових ознак.
+
+```{r covariation-scatter, fig.cap="Рис. 4. Залежність ціни квартири від загальної площі за районами"}
+ggplot(apts_q4, aes(x = area_sqm, y = price_k, color = district)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.9) +
+  labs(
+    title = "Коваріація площі та ціни квартири за районами",
+    x = "Загальна площа, м²",
+    y = "Вартість квартири, тис. $",
+    color = "Район"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Побудуємо матрицю кореляцій Пірсона та її візуалізацію засобами `corrplot`:
+
+```{r correlation-matrix, fig.cap="Рис. 5. Кореляційна матриця числових ознак квартир"}
+cor_mat <- cor(num_cols)
+
+knitr::kable(
+  round(cor_mat, 3),
+  caption = "Табл. 3. Матриця коефіцієнтів кореляції Пірсона"
+)
+
+corrplot(
+  cor_mat,
+  method = "color",
+  type = "upper",
+  order = "hclust",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.cex = 0.85,
+  number.cex = 0.8
+)
+```
+
+```{r pairs-plot, fig.cap="Рис. 6. Матриця парних діаграм розсіювання числових ознак"}
+pairs(
+  num_cols,
+  main = "Парні залежності характеристик квартир",
+  pch = 19,
+  col = as.numeric(apts_q4$district)
+)
+```
+
+Спостерігається дуже сильна позитивна кореляція між `area_sqm`, `rooms` та `price_k` (коефіцієнт кореляції вище 0.85), що підтверджує доцільність зниження розмірності даних.
+
+# Зниження розмірності (PCA) та сегментація об'єктів
+
+Застосуємо метод головних компонент (`prcomp` зі стандартизацією змінних) до числових характеристик квартир (`area_sqm`, `rooms`, `floor`, `total_floors`, `price_k`, `price_per_sqm`).
+
+```{r pca-analysis}
+pca_res <- prcomp(num_cols, center = TRUE, scale. = TRUE)
+
+eig_values <- pca_res$sdev^2
+var_pct <- eig_values / sum(eig_values) * 100
+cum_var_pct <- cumsum(var_pct)
+
+pca_table <- data.frame(
+  component = paste0("PC", seq_along(eig_values)),
+  eigenvalue = round(eig_values, 3),
+  variance_pct = round(var_pct, 2),
+  cumulative_pct = round(cum_var_pct, 2)
+)
+
+knitr::kable(
+  pca_table,
+  col.names = c("Компонента", "Власне значення", "Частка дисперсії (%)", "Накопичена дисперсія (%)"),
+  caption = "Табл. 4. Власні значення та пояснена дисперсія головних компонент"
+)
+
+loadings_df <- as.data.frame(round(pca_res$rotation[, 1:3], 3))
+
+knitr::kable(
+  loadings_df,
+  caption = "Табл. 5. Навантаження змінних на перші три головні компоненти"
+)
+```
+
+Побудуємо графік кам'янистого осипу (*Scree plot*) та проєкцію квартир у просторі перших двох головних компонент (`PC1` та `PC2`), а також виконаємо кластеризацію методом $k$-середніх (`kmeans`, $k = 3$) для виділення цінових сегментів.
+
+```{r pca-scree, fig.cap="Рис. 7. Частка поясненої дисперсії головними компонентами (Scree plot)"}
+ggplot(pca_table, aes(x = component, y = variance_pct, group = 1)) +
+  geom_col(fill = "#3498DB", alpha = 0.8) +
+  geom_line(color = "#E74C3C", linewidth = 1) +
+  geom_point(color = "#E74C3C", size = 3) +
+  geom_text(aes(label = paste0(variance_pct, "%")), vjust = -0.6, size = 3.5) +
+  labs(
+    title = "Внесок головних компонент у пояснення дисперсії",
+    x = "Головна компонента",
+    y = "Частка дисперсії, %"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r pca-segmentation, fig.cap="Рис. 8. Візуалізація квартир у просторі PC1-PC2 з кластеризацією k-means"}
+set.seed(42)
+km <- kmeans(scale(num_cols), centers = 3, nstart = 25)
+
+pca_scores <- as.data.frame(pca_res$x[, 1:2]) %>%
+  mutate(
+    district = apts_q4$district,
+    cluster = factor(km$cluster, labels = c("Сегмент 1", "Сегмент 2", "Сегмент 3"))
+  )
+
+ggplot(pca_scores, aes(x = PC1, y = PC2, color = cluster, shape = district)) +
+  geom_point(size = 3, alpha = 0.85) +
+  stat_ellipse(aes(group = cluster), linetype = "dashed", linewidth = 0.8) +
+  labs(
+    title = "Сегментація квартир у просторі головних компонент (PC1, PC2)",
+    subtitle = "Перші дві компоненти пояснюють основну структуру взаємозв'язків даних",
+    x = paste0("PC1 (", pca_table$variance_pct[1], "%)"),
+    y = paste0("PC2 (", pca_table$variance_pct[2], "%)"),
+    color = "Кластер",
+    shape = "Район"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+# Висновки
+
+У ході виконання лабораторної роботи №3 проведено повний розвідувальний аналіз даних (EDA) на основі підготовленого набору квартир:
+
+1. **Якість даних:** підтверджено відсутність пропусків (`NA`) та нульових значень у зрізі `Q4`; усі змінні мають коректні типи та помірну варіацію без критичних аномалій.
+2. **Варіація та розподіли:** виявлено чітку диференціацію вартості 1 м² між районами (найдорожчі - Печерськ та Центр, найдоступніша - Троєщина).
+3. **Кореляційний аналіз:** встановлено сильний позитивний зв'язок між загальною площею, кількістю кімнат і вартістю квартири ($r > 0.85$), тоді як поверховість має слабкий вплив на ціну.
+4. **Зниження розмірності та сегментація:** методом головних компонент (PCA) 6 вихідних числових ознак зведено до 2-3 інформативних компонент, а кластеризація `kmeans` дозволила виділити 3 однорідні ринкові сегменти квартир у просторі `PC1-PC2`.

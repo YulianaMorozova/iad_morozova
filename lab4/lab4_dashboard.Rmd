@@ -1,0 +1,91 @@
+---
+title: "Дашборд: Прогнозування цін на квартири"
+author: "Морозова Юліана"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+library(flexdashboard)
+library(rio)
+library(dplyr)
+library(ggplot2)
+
+apts <- import("data/apartments_tidy.csv") %>%
+  mutate(
+    price_per_sqm = round(price_k * 1000 / area_sqm, 0)
+  )
+
+apts_q4 <- apts %>%
+  filter(quarter == "Q4")
+```
+
+Column {data-width=550}
+-----------------------------------------------------------------------
+
+### Залежність вартості квартири від площі (Q4)
+
+```{r}
+ggplot(apts_q4, aes(x = area_sqm, y = price_k, color = district)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.9) +
+  labs(
+    x = "Загальна площа, м²",
+    y = "Вартість, тис. $",
+    color = "Район"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+### Квартальна динаміка середньої ціни за кімнатністю
+
+```{r}
+apts %>%
+  group_by(quarter, rooms) %>%
+  summarise(avg_price = mean(price_k), .groups = "drop") %>%
+  ggplot(aes(x = quarter, y = avg_price, color = factor(rooms), group = rooms)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  labs(
+    x = "Квартал",
+    y = "Середня ціна, тис. $",
+    color = "Кімнат"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+Column {data-width=450}
+-----------------------------------------------------------------------
+
+### Середня вартість 1 м² за районами (Q4)
+
+```{r}
+apts_q4 %>%
+  group_by(district) %>%
+  summarise(avg_sqm = round(mean(price_per_sqm), 0), .groups = "drop") %>%
+  ggplot(aes(x = reorder(district, avg_sqm), y = avg_sqm, fill = district)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    x = "Район",
+    y = "Середня ціна за м², $"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+### Топ-10 квартир за вартістю у 4-му кварталі
+
+```{r}
+apts_q4 %>%
+  arrange(desc(price_k)) %>%
+  select(district, area_sqm, rooms, renovation, price_k, price_per_sqm) %>%
+  head(10) %>%
+  knitr::kable(
+    col.names = c("Район", "Площа (м²)", "Кімнат", "Ремонт", "Ціна (тис. $)", "Ціна/м² ($)")
+  )
+```

@@ -1,0 +1,222 @@
+---
+title: "Лабораторна робота №5. Побудова регресійних моделей"
+subtitle: "Тема дослідження: Прогнозування цін на квартири"
+author: "Морозова Юліана"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+# Мета роботи та постановка задачі регресії
+
+**Мета роботи:** навчитися будувати та оцінювати моделі парної й багатовимірної лінійної, нелінійної регресії на основі статистичного підходу (МНК) та методів машинного навчання (`randomForest`) засобами мови R у середовищі RStudio.
+
+У задачі **«Прогнозування цін на квартири»** залежна змінна (відгук) $Y$ - це неперервна вартість квартири `price_k` (тис. \$), а вектор предикторів $X$ містить площу `area_sqm`, кількість кімнат `rooms`, поверх `floor`, поверховість будинку `total_floors`, район `district` та стан ремонту `renovation`.
+
+Формально параметрична регресійна модель описується рівнянням:
+
+$$E(Y \mid x_1, x_2, \dots, x_n) = f(\beta, x_1, x_2, \dots, x_n) + \varepsilon$$
+
+де $\varepsilon$ - випадкова похибка моделі.
+
+# Підготовка даних та поділ на навчальну й тестову вибірки
+
+Завантажимо очищені дані з попередніх лабораторних робіт, сформуємо зріз 4-го кварталу (`Q4`) та виконаємо стратифікований за змінною району (або випадковий з фіксованим `set.seed`) поділ вибірки на навчальну (80%) та тестову (20%) частини.
+
+```{r data-split}
+library(rio)
+library(dplyr)
+library(ggplot2)
+library(randomForest)
+
+apts_q4 <- import("data/apartments_tidy.csv") %>%
+  filter(quarter == "Q4") %>%
+  mutate(
+    district = factor(district),
+    renovation = factor(renovation)
+  ) %>%
+  select(area_sqm, rooms, floor, total_floors, district, renovation, price_k)
+
+set.seed(42)
+n_total <- nrow(apts_q4)
+train_idx <- sample(seq_len(n_total), size = floor(0.8 * n_total))
+
+train_df <- apts_q4[train_idx, ]
+test_df <- apts_q4[-train_idx, ]
+
+knitr::kable(
+  data.frame(
+    sample = c("Навчальна (train)", "Тестова (test)", "Усього"),
+    rows = c(nrow(train_df), nrow(test_df), n_total)
+  ),
+  col.names = c("Вибірка", "Кількість об'єктів"),
+  caption = "Табл. 1. Розподіл спостережень на навчальну та тестову вибірки"
+)
+```
+
+# Статистичний підхід: лінійні та поліноміальні моделі (МНК)
+
+Побудуємо три параметричні моделі методом найменших квадратів (`lm`):
+
+1. **Парна лінійна регресія:** $y = \beta_0 + \beta_1 \cdot \text{area\_sqm}$.
+2. **Парна поліноміальна (квадратична) регресія:** $y = \beta_0 + \beta_1 \cdot \text{area\_sqm} + \beta_2 \cdot \text{area\_sqm}^2$.
+3. **Множинна лінійна регресія:** ураховує всі доступні числові та категоріальні предиктори.
+
+```{r ols-models}
+m_simple <- lm(price_k ~ area_sqm, data = train_df)
+m_poly <- lm(price_k ~ area_sqm + I(area_sqm^2), data = train_df)
+m_mult <- lm(price_k ~ area_sqm + rooms + floor + total_floors + district + renovation, data = train_df)
+
+coef_table <- as.data.frame(round(summary(m_mult)$coefficients, 4))
+
+knitr::kable(
+  coef_table,
+  col.names = c("Оцінка", "Ст. похибка", "t-критерій", "p-value"),
+  caption = "Табл. 2. Оцінки коефіцієнтів множинної лінійної регресії"
+)
+```
+
+Візуалізуємо парну лінійну та квадратичну регресію на тлі навчальних даних, а також перевіримо діагностичні графіки залишків множинної регресії.
+
+```{r ols-plots, fig.cap="Рис. 1. Порівняння парної лінійної та квадратичної регресії"}
+ggplot(train_df, aes(x = area_sqm, y = price_k)) +
+  geom_point(aes(color = district), size = 2.5, alpha = 0.85) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, color = "#E74C3C", linewidth = 1) +
+  geom_smooth(method = "lm", formula = y ~ poly(x, 2), se = FALSE, color = "#2C3E50", linetype = "dashed", linewidth = 1) +
+  labs(
+    title = "Парна лінійна (червона) та поліноміальна (пунктир) регресії",
+    x = "Загальна площа, м²",
+    y = "Вартість квартири, тис. $",
+    color = "Район"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r ols-diagnostics, fig.cap="Рис. 2. Діагностика залишків множинної лінійної регресії"}
+par(mfrow = c(1, 2))
+plot(m_mult, which = 1)
+plot(m_mult, which = 2)
+par(mfrow = c(1, 1))
+```
+
+З діагностичних графіків видно, що залишки розподілені близько до нормального закону (графік Q-Q), а статистично значущими предикторами з $p < 0.05$ є площа `area_sqm` та район розташування `district`.
+
+# Модель машинного навчання: випадковий ліс (`randomForest`)
+
+Побудуємо непараметричну модель регресії на основі ансамблю дерев рішень (`randomForest`) та оцінимо важливість кожної ознаки за приростом похибки прогнозу (`%IncMSE`).
+
+```{r rf-model, fig.cap="Рис. 3. Важливість ознак у моделі випадкового лісу"}
+set.seed(42)
+m_rf <- randomForest(
+  price_k ~ area_sqm + rooms + floor + total_floors + district + renovation,
+  data = train_df,
+  ntree = 500,
+  importance = TRUE
+)
+
+imp_df <- as.data.frame(importance(m_rf)) %>%
+  mutate(feature = rownames(.)) %>%
+  arrange(desc(`%IncMSE`))
+
+ggplot(imp_df, aes(x = reorder(feature, `%IncMSE`), y = `%IncMSE`, fill = `%IncMSE`)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "Важливість предикторів для прогнозування ціни (Random Forest)",
+    x = "Ознака",
+    y = "Приріст MSE при перестановці (%IncMSE)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Найбільший вплив на точність прогнозування вартості квартири мають **район (`district`)**, **загальна площа (`area_sqm`)** та **кількість кімнат (`rooms`)**.
+
+# Оцінка та порівняння якості моделей на тестовій вибірці
+
+Обчислимо ключові метрики якості прогнозу на незалежній тестовій вибірці (`test_df`):
+
+- **RMSE** (Root Mean Squared Error) - корінь із середньоквадратичної похибки (тис. \$);
+- **MAE** (Mean Absolute Error) - середня абсолютна похибка (тис. \$);
+- **$R^2$** - коефіцієнт детермінації на тестовій вибірці.
+
+```{r model-evaluation}
+calc_metrics <- function(actual, predicted) {
+  rmse <- sqrt(mean((actual - predicted)^2))
+  mae <- mean(abs(actual - predicted))
+  r2 <- 1 - sum((actual - predicted)^2) / sum((actual - mean(actual))^2)
+  c(RMSE = round(rmse, 3), MAE = round(mae, 3), R2 = round(r2, 4))
+}
+
+pred_simple <- predict(m_simple, newdata = test_df)
+pred_poly <- predict(m_poly, newdata = test_df)
+pred_mult <- predict(m_mult, newdata = test_df)
+pred_rf <- predict(m_rf, newdata = test_df)
+
+metrics_df <- bind_rows(
+  c(Model = "Парна лінійна регресія (OLS)", calc_metrics(test_df$price_k, pred_simple)),
+  c(Model = "Поліноміальна регресія 2-го степеня", calc_metrics(test_df$price_k, pred_poly)),
+  c(Model = "Множинна лінійна регресія (OLS)", calc_metrics(test_df$price_k, pred_mult)),
+  c(Model = "Випадковий ліс (Random Forest)", calc_metrics(test_df$price_k, pred_rf))
+)
+
+knitr::kable(
+  metrics_df,
+  col.names = c("Модель", "RMSE (тис. $)", "MAE (тис. $)", "R² (test)"),
+  caption = "Табл. 3. Порівняння точності регресійних моделей на тестовій вибірці"
+)
+```
+
+Візуалізуємо відповідність прогнозованих значень фактичним для двох найкращих моделей - множинної лінійної регресії та випадкового лісу.
+
+```{r actual-vs-pred, fig.cap="Рис. 4. Фактичні та прогнозовані ціни квартир на тестовій вибірці"}
+comp_df <- bind_rows(
+  data.frame(actual = test_df$price_k, predicted = pred_mult, model = "Множинна лінійна (OLS)"),
+  data.frame(actual = test_df$price_k, predicted = pred_rf, model = "Випадковий ліс (RF)")
+)
+
+ggplot(comp_df, aes(x = actual, y = predicted, color = model)) +
+  geom_point(size = 3, alpha = 0.85) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
+  labs(
+    title = "Порівняння фактичної та прогнозованої ціни (тестова вибірка)",
+    x = "Фактична ціна, тис. $",
+    y = "Прогнозована ціна, тис. $",
+    color = "Модель"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+# Висновки
+
+У ході виконання лабораторної роботи №5 побудовано та порівняно чотири регресійні моделі для задачі **«Прогнозування цін на квартири»**:
+
+1. Парні моделі (лінійна та квадратична), що враховують лише площу `area_sqm`, пояснюють загальний тренд, але мають помітно вищу похибку (`RMSE`), оскільки ігнорують вплив району.
+2. Додавання категоріальних та структурних факторів у **множинну лінійну регресію** різко покращує якість прогнозу, зменшуючи `RMSE` та `MAE` і забезпечуючи високий коефіцієнт детермінації $R^2$ на тестовій вибірці.
+3. Непараметрична модель **випадкового лісу (`randomForest`)** також демонструє високу точність і підтверджує, що ключовими факторами ціноутворення є район розташування та площа квартири.
+4. Для подальшого практичного використання в даній задачі оптимальною є множинна лінійна регресія завдяки поєднанню високої точності та повної інтерпретованості коефіцієнтів.

@@ -1,0 +1,297 @@
+---
+title: "Лабораторна робота №2. Маніпулювання даними"
+subtitle: "Тема дослідження: Прогнозування цін на квартири"
+author: "Морозова Юліана"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+# Мета роботи та постановка задачі
+
+**Мета роботи:** освоїти етап підготовки та маніпулювання даними (*Data Wrangling* = *Tidy + Transform*) у середовищі RStudio мовою програмування R:
+
+1. Виконувати імпорт, експорт і конвертацію даних різних форматів засобами пакета `rio`.
+2. Приводити сирі дані до «охайного» (*tidy*) вигляду та обробляти пропущені значення (`NA`) за допомогою пакета `tidyr`.
+3. Маніпулювати даними за допомогою дієслів `dplyr` і потокового оператора `%>%`.
+4. Створювати реляційну базу даних SQLite (`DBI`, `RSQLite`) і виконувати до неї запити через `dbplyr` із подальшою візуалізацією в `ggplot2`.
+
+Як основу використано результати та набір даних із **Лабораторної роботи №1** (`apartments_lab1.csv`) разом із квадратичною моделлю вартості житла:
+
+$$y(x) = b_0 + b_1 x + b_2 x^2, \quad b_0 = 12.5,\; b_1 = 1.15,\; b_2 = 0.0025$$
+
+де $x$ - загальна площа квартири (м²), а $y(x)$ - базова прогнозована ціна (тис. \$).
+
+# Імпорт та конвертація даних пакетом `rio`
+
+Імпортуємо таблицю даних із першої лабораторної роботи, продемонструємо конвертацію між форматами (`csv` → `rds` → `csv`) та переглянемо перші рядки.
+
+```{r rio-import-convert}
+library(rio)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(DBI)
+library(RSQLite)
+
+apartments_lab1 <- import("data/apartments_lab1.csv")
+
+convert("data/apartments_lab1.csv", "data/apartments_lab1.rds")
+apartments_rds <- import("data/apartments_lab1.rds")
+
+knitr::kable(
+  head(apartments_rds, 6),
+  col.names = c("Площа (м²)", "Прогнозна ціна ЛР1 (тис. $)", "Спостережувана ціна ЛР1 (тис. $)"),
+  caption = "Табл. 1. Дані, успадковані з Лабораторної роботи №1"
+)
+```
+
+# Формування та приведення даних до охайного вигляду (`tidyr`)
+
+На основі сітки площ із ЛР №1 сформуємо розширений набір сирих даних ринку квартир із додатковими ознаками (`district`, `rooms`, `floor_info`, `renovation`), реалістичними пропусками (`NA`) та квартальними цінами у «широкому» форматі (`Q1`, `Q2`, `Q3`, `Q4`).
+
+```{r raw-data-gen}
+set.seed(123)
+
+districts <- c("Центр", "Печерськ", "Поділ", "Оболонь", "Троєщина")
+district_coef <- c("Центр" = 1.25, "Печерськ" = 1.30, "Поділ" = 1.15, "Оболонь" = 1.00, "Троєщина" = 0.82)
+
+raw_apartments <- apartments_lab1 %>%
+  crossing(district = districts) %>%
+  mutate(
+    apt_id = row_number(),
+    rooms = case_when(
+      area_sqm < 45 ~ 1L,
+      area_sqm <= 75 ~ 2L,
+      area_sqm <= 100 ~ 3L,
+      TRUE ~ 4L
+    ),
+    total_floors = sample(c(5, 9, 16, 24), n(), replace = TRUE),
+    floor = pmin(sample(1:22, n(), replace = TRUE), total_floors),
+    floor_info = paste0(floor, "/", total_floors),
+    renovation = sample(c("Євроремонт", "Житловий стан", "Без ремонту", NA_character_), n(), replace = TRUE, prob = c(0.45, 0.30, 0.15, 0.10)),
+    coef = district_coef[district],
+    Q1 = round(predicted_price_k * coef + rnorm(n(), 0, 2.5), 2),
+    Q2 = round(Q1 * runif(n(), 0.99, 1.03), 2),
+    Q3 = round(Q2 * runif(n(), 1.00, 1.04), 2),
+    Q4 = round(Q3 * runif(n(), 0.99, 1.05), 2)
+  ) %>%
+  select(apt_id, district, area_sqm, rooms, floor_info, renovation, Q1, Q2, Q3, Q4)
+
+raw_apartments$area_sqm[c(4, 19, 42)] <- NA
+raw_apartments$Q3[c(7, 25)] <- NA
+
+export(raw_apartments, "data/apartments_raw.csv")
+
+knitr::kable(
+  head(raw_apartments, 8),
+  caption = "Табл. 2. Фрагмент сирих даних у широкому форматі з пропусками NA"
+)
+```
+
+Приведемо таблицю до охайного вигляду за допомогою функцій пакета `tidyr`:
+
+1. `separate()` - розділимо складене поле `floor_info` на числові колонки `floor` та `total_floors`.
+2. `mutate()` + `replace_na()` - заповнимо пропуски в площі медіанним значенням, а відсутні категорії ремонту позначимо як `"Не вказано"`.
+3. `pivot_longer()` - перетворимо квартальні стовпці `Q1:Q4` в охайний довгий формат (`quarter`, `price_k`), після чого заповнимо пропуски `price_k` середнім значенням по об'єкту.
+
+```{r tidyr-clean}
+tidy_apartments <- raw_apartments %>%
+  separate(floor_info, into = c("floor", "total_floors"), sep = "/", convert = TRUE) %>%
+  mutate(
+    area_sqm = replace_na(area_sqm, median(area_sqm, na.rm = TRUE)),
+    renovation = replace_na(renovation, "Не вказано")
+  ) %>%
+  pivot_longer(
+    cols = starts_with("Q"),
+    names_to = "quarter",
+    values_to = "price_k"
+  ) %>%
+  group_by(apt_id) %>%
+  mutate(
+    price_k = replace_na(price_k, round(mean(price_k, na.rm = TRUE), 2))
+  ) %>%
+  ungroup()
+
+export(tidy_apartments, "data/apartments_tidy.csv")
+
+knitr::kable(
+  head(tidy_apartments, 8),
+  caption = "Табл. 3. Фрагмент охайних даних (tidy data) після обробки в tidyr"
+)
+```
+
+# Маніпулювання даними засобами `dplyr`
+
+Виконаємо типові операції трансформації та агрегації за допомогою `dplyr` і потокового оператора `%>%`:
+
+- обчислимо модельну базову ціну з ЛР №1 `model_price_lab1`, ціну за 1 м² `price_per_sqm` та відсоткове відхилення від моделі ЛР №1 `diff_pct`;
+- згрупуємо дані за районами та кімнатністю й обчислимо середні показники.
+
+```{r dplyr-transform}
+b0 <- 12.5
+b1 <- 1.15
+b2 <- 0.0025
+
+apartments_enriched <- tidy_apartments %>%
+  mutate(
+    model_price_lab1 = round(b0 + b1 * area_sqm + b2 * area_sqm^2, 2),
+    price_per_sqm = round(price_k * 1000 / area_sqm, 0),
+    diff_pct = round((price_k - model_price_lab1) / model_price_lab1 * 100, 1)
+  )
+
+district_stats <- apartments_enriched %>%
+  filter(quarter == "Q4") %>%
+  group_by(district) %>%
+  summarise(
+    objects = n(),
+    avg_area = round(mean(area_sqm), 1),
+    avg_price_k = round(mean(price_k), 2),
+    avg_price_sqm = round(mean(price_per_sqm), 0),
+    avg_diff_pct = round(mean(diff_pct), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(avg_price_sqm))
+
+knitr::kable(
+  district_stats,
+  col.names = c("Район", "Кількість об'єктів", "Середня площа (м²)", "Середня ціна Q4 (тис. $)", "Ціна за м² ($)", "Відхилення від моделі ЛР1 (%)"),
+  caption = "Табл. 4. Агрегована статистика вартості квартир по районах (4 квартал)"
+)
+```
+
+# Робота з реляційною базою даних SQLite (`DBI`, `RSQLite`, `dbplyr`)
+
+Створимо реляційну базу даних SQLite `data/apartments.sqlite3`, експортуємо туди збагачену таблицю `apartments` і таблицю `apartments_lab1` із налаштуванням індексів за полями `district`, `rooms`, `quarter`, `area_sqm`.
+
+```{r sqlite-setup}
+db_path <- "data/apartments.sqlite3"
+if (file.exists(db_path)) {
+  file.remove(db_path)
+}
+
+con <- DBI::dbConnect(RSQLite::SQLite(), dbname = db_path)
+
+apartments_db <- copy_to(
+  con,
+  apartments_enriched,
+  "apartments",
+  temporary = FALSE,
+  indexes = list("district", "rooms", "quarter", "area_sqm")
+)
+
+lab1_db <- copy_to(
+  con,
+  apartments_lab1,
+  "apartments_lab1",
+  temporary = FALSE,
+  indexes = list("area_sqm")
+)
+
+apartments_db %>%
+  select(apt_id, district, area_sqm, rooms, quarter, price_k) %>%
+  head(6) %>%
+  collect() %>%
+  knitr::kable(caption = "Табл. 5. Вибірка полів із таблиці apartments у БД SQLite")
+```
+
+Виконаємо ліниві SQL-запити до бази даних через `dbplyr`:
+
+1. Відфільтруємо просторі квартири (`area_sqm > 80`) із високою вартістю (`price_k > 130` тис. \$) у 4-му кварталі.
+2. Обчислимо середню вартість квартир за кількістю кімнат і кварталами, після чого візуалізуємо динаміку в `ggplot2`.
+
+```{r sqlite-queries, fig.cap="Рис. 1. Квартальна динаміка середньої вартості квартир за кількістю кімнат (дані з БД SQLite)"}
+high_value_apts <- apartments_db %>%
+  filter(quarter == "Q4", area_sqm > 80, price_k > 130) %>%
+  select(apt_id, district, area_sqm, rooms, floor, renovation, price_k) %>%
+  arrange(desc(price_k)) %>%
+  head(8) %>%
+  collect()
+
+knitr::kable(
+  high_value_apts,
+  caption = "Табл. 6. Топ-8 просторих квартир вартістю понад 130 тис. $ (запит до SQLite)"
+)
+
+quarterly_by_rooms <- apartments_db %>%
+  group_by(quarter, rooms) %>%
+  summarise(
+    avg_price_k = mean(price_k, na.rm = TRUE),
+    count = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(quarter, rooms) %>%
+  collect()
+
+ggplot(quarterly_by_rooms, aes(x = quarter, y = avg_price_k, color = factor(rooms), group = rooms)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 3) +
+  labs(
+    title = "Квартальна динаміка середньої ціни квартир",
+    subtitle = "Агрегація виконана безпосередньо на стороні SQLite через dbplyr",
+    x = "Квартал",
+    y = "Середня ціна, тис. $",
+    color = "Кількість кімнат"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Побудуємо також порівняльний графік ціни за м² у розрізі районів на основі даних із бази SQLite:
+
+```{r sqlite-district-plot, fig.cap="Рис. 2. Середня вартість 1 м² житла по районах у 4-му кварталі"}
+district_q4 <- apartments_db %>%
+  filter(quarter == "Q4") %>%
+  group_by(district) %>%
+  summarise(
+    avg_price_sqm = mean(price_per_sqm, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  collect()
+
+ggplot(district_q4, aes(x = reorder(district, avg_price_sqm), y = avg_price_sqm, fill = district)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "Середня вартість 1 м² житла за районами (Q4)",
+    x = "Район",
+    y = "Вартість за м², $"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Коректно закриємо з'єднання з базою даних SQLite:
+
+```{r sqlite-disconnect}
+DBI::dbDisconnect(con)
+```
+
+# Висновки
+
+У ході виконання лабораторної роботи №2 на основі даних та моделі з першої лабораторної роботи:
+
+1. Виконано імпорт (`apartments_lab1.csv`) та конвертацію форматів даних засобами пакета `rio`.
+2. Сформовано розширений набір даних ринку квартир і приведено його до охайного вигляду за допомогою `tidyr` (`separate()`, `replace_na()`, `pivot_longer()`).
+3. Проведено трансформацію та групову агрегацію даних у парадигмі `dplyr` із використанням потокового оператора `%>%`, порівнявши фактичні ціни з базовою моделлю ЛР №1.
+4. Створено реляційну базу даних SQLite (`data/apartments.sqlite3`) з індексованими таблицями, виконано до неї SQL-запити через `dbplyr` та візуалізовано результати засобами `ggplot2`.
